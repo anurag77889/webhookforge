@@ -1,9 +1,10 @@
 """Celery task that delivers a webhook to a single subscriber endpoint."""
 
+import uuid
+
 import httpx
 import structlog
 from celery import Task
-from celery.exceptions import MaxRetriesExceededError
 
 from app.celery_app import celery_app
 from app.config import settings
@@ -26,9 +27,14 @@ logger = structlog.get_logger()
 def deliver_webhook(self: Task, event_id: str, subscription_id: str) -> None:
     """POST an event payload to a subscriber endpoint.
 
-    On transient failure the task retries with exponential backoff + jitter.
-    After all retries are exhausted the event is moved to the dead-letter
+    On failure the task retries with exponential backoff + jitter. When the
+    final allowed attempt fails, the delivery is moved to the dead-letter
     queue.
+
+    The retry budget is checked *before* calling ``self.retry``: once retries
+    are exhausted, Celery's ``retry(exc=...)`` re-raises ``exc`` instead of
+    ``MaxRetriesExceededError``, so catching that error would never reach the
+    dead-letter path.
     """
     attempt_number = self.request.retries + 1
     log = logger.bind(
@@ -38,114 +44,93 @@ def deliver_webhook(self: Task, event_id: str, subscription_id: str) -> None:
     )
     log.info("delivery_attempt_started")
 
+    endpoint_url, headers, payload_bytes = build_signed_request(event_id, subscription_id)
+
+    response_code: int | None = None
+    response_body: str | None = None
     try:
-        endpoint_url, headers, payload_bytes = build_signed_request(
-            event_id, subscription_id
-        )
-
         with httpx.Client(timeout=settings.DELIVERY_TIMEOUT_SECONDS) as client:
-            response = client.post(
-                endpoint_url,
-                headers=headers,
-                content=payload_bytes,
-            )
-
+            response = client.post(endpoint_url, headers=headers, content=payload_bytes)
+    except httpx.RequestError as exc:
+        # Network-level failure (connection refused, DNS error, timeout).
+        failure: Exception = exc
+        error_detail = str(exc)
+    else:
+        response_code = response.status_code
+        response_body = response.text[:1000]
         if response.is_success:
             record_attempt(
                 event_id,
                 subscription_id,
                 attempt_number=attempt_number,
                 status="success",
-                response_code=response.status_code,
-                response_body=response.text[:1000],
+                response_code=response_code,
+                response_body=response_body,
             )
             publish_status_update(
                 event_id, subscription_id, "success",
-                response_code=response.status_code,
+                response_code=response_code,
                 attempt_number=attempt_number,
             )
-            log.info("delivery_success", response_code=response.status_code)
+            log.info("delivery_success", response_code=response_code)
             return
 
-        # Non-2xx: record as failed and trigger retry path
         error_detail = f"HTTP {response.status_code}: {response.text[:200]}"
-        record_attempt(
-            event_id,
-            subscription_id,
-            attempt_number=attempt_number,
-            status="failed",
-            response_code=response.status_code,
-            response_body=response.text[:1000],
-            error_detail=error_detail,
-        )
-        raise httpx.HTTPStatusError(
+        failure = httpx.HTTPStatusError(
             error_detail, request=response.request, response=response
         )
 
-    except (httpx.RequestError, httpx.TimeoutException) as exc:
-        # Network-level failure (connection refused, DNS error, timeout)
-        record_attempt(
+    attempt_id = record_attempt(
+        event_id,
+        subscription_id,
+        attempt_number=attempt_number,
+        status="failed",
+        response_code=response_code,
+        response_body=response_body,
+        error_detail=error_detail,
+    )
+
+    max_retries = self.max_retries
+    if max_retries is not None and self.request.retries >= max_retries:
+        _dead_letter(
             event_id,
             subscription_id,
             attempt_number=attempt_number,
-            status="failed",
-            error_detail=str(exc),
+            reason=error_detail,
+            final_attempt_id=attempt_id,
+            response_code=response_code,
+            log=log,
         )
-        publish_status_update(
-            event_id, subscription_id, "failed",
-            attempt_number=attempt_number,
-        )
-        log.warning(
-            "delivery_failed",
-            error=str(exc),
-            retries_remaining=settings.MAX_DELIVERY_RETRIES - self.request.retries,
-        )
+        return
 
-        try:
-            raise self.retry(
-                exc=exc,
-                countdown=backoff_seconds(self.request.retries),
-            )
-        except MaxRetriesExceededError:
-            _dead_letter(self, event_id, subscription_id, str(exc), log)
-
-    except httpx.HTTPStatusError as exc:
-        # Non-2xx response — already recorded above
-        publish_status_update(
-            event_id, subscription_id, "failed",
-            attempt_number=attempt_number,
-        )
-        log.warning(
-            "delivery_failed",
-            error=str(exc),
-            retries_remaining=settings.MAX_DELIVERY_RETRIES - self.request.retries,
-        )
-
-        try:
-            raise self.retry(
-                exc=exc,
-                countdown=backoff_seconds(self.request.retries),
-            )
-        except MaxRetriesExceededError:
-            _dead_letter(self, event_id, subscription_id, str(exc), log)
+    publish_status_update(
+        event_id, subscription_id, "failed",
+        response_code=response_code,
+        attempt_number=attempt_number,
+    )
+    log.warning(
+        "delivery_failed",
+        error=error_detail,
+        retries_remaining=None if max_retries is None else max_retries - self.request.retries,
+    )
+    raise self.retry(exc=failure, countdown=backoff_seconds(self.request.retries))
 
 
 def _dead_letter(
-    task: Task,
     event_id: str,
     subscription_id: str,
+    *,
+    attempt_number: int,
     reason: str,
+    final_attempt_id: uuid.UUID,
+    response_code: int | None,
     log: structlog.stdlib.BoundLogger,
 ) -> None:
-    """Move to the dead-letter queue after exhausting all retries."""
-    # Record a final dead_lettered attempt
-    final_attempt_id = record_attempt(
-        event_id,
-        subscription_id,
-        attempt_number=task.request.retries + 1,
-        status="dead_lettered",
-        error_detail=reason,
-    )
+    """Move a delivery to the dead-letter queue after its final failed attempt.
+
+    ``move_to_dlq`` marks the already-recorded final attempt as
+    ``dead_lettered`` in place, so its response code and body are preserved.
+    """
     move_to_dlq(
         event_id,
         subscription_id,
@@ -154,6 +139,7 @@ def _dead_letter(
     )
     publish_status_update(
         event_id, subscription_id, "dead_lettered",
-        attempt_number=task.request.retries + 1,
+        response_code=response_code,
+        attempt_number=attempt_number,
     )
     log.error("delivery_dead_lettered", reason=reason)
