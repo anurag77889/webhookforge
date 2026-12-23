@@ -10,11 +10,14 @@ from app.celery_app import celery_app
 from app.config import settings
 from app.services.backoff import backoff_seconds
 from app.services.delivery import (
+    DeliveryTargetMissingError,
+    SubscriptionInactiveError,
     build_signed_request,
     move_to_dlq,
     publish_status_update,
     record_attempt,
 )
+from app.services.egress import EgressResolutionError, EgressValidationError, validate_egress_url
 
 logger = structlog.get_logger()
 
@@ -44,14 +47,42 @@ def deliver_webhook(self: Task, event_id: str, subscription_id: str) -> None:
     )
     log.info("delivery_attempt_started")
 
-    endpoint_url, headers, payload_bytes = build_signed_request(event_id, subscription_id)
-
+    try:
+        endpoint_url, headers, payload_bytes = build_signed_request(event_id, subscription_id)
+    except (DeliveryTargetMissingError, SubscriptionInactiveError) as exc:
+        log.warning("delivery_skipped", reason=str(exc))
+        return
+    
     response_code: int | None = None
     response_body: str | None = None
+
     try:
-        with httpx.Client(timeout=settings.DELIVERY_TIMEOUT_SECONDS) as client:
+        validate_egress_url(endpoint_url, allow_private=settings.ALLOW_PRIVATE_EGRESS)
+        with httpx.Client(
+            timeout=settings.DELIVERY_TIMEOUT_SECONDS,
+            follow_redirects=False,
+        ) as client:
             response = client.post(endpoint_url, headers=headers, content=payload_bytes)
-    except httpx.RequestError as exc:
+    except EgressValidationError as exc:
+        error_detail = str(exc)
+        attempt_id = record_attempt(
+            event_id,
+            subscription_id,
+            attempt_number=attempt_number,
+            status="failed",
+            error_detail=error_detail,
+        )
+        _dead_letter(
+            event_id,
+            subscription_id,
+            attempt_number=attempt_number,
+            reason=error_detail,
+            final_attempt_id=attempt_id,
+            response_code=None,
+            log=log,
+        )
+        return
+    except (httpx.RequestError, EgressResolutionError) as exc:
         # Network-level failure (connection refused, DNS error, timeout).
         failure: Exception = exc
         error_detail = str(exc)

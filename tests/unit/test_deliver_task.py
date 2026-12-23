@@ -14,6 +14,8 @@ import httpx
 import pytest
 from celery.exceptions import Retry
 
+from app.services.delivery import DeliveryTargetMissingError, SubscriptionInactiveError
+from app.services.egress import EgressResolutionError, EgressValidationError
 from app.tasks.deliver import deliver_webhook
 
 # Documented policy: four retries plus the initial attempt = five attempts.
@@ -25,6 +27,7 @@ TOTAL_ATTEMPTS = MAX_RETRIES + 1
 def fixed_retry_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin the policy so tests don't depend on a local .env override."""
     monkeypatch.setattr(deliver_webhook, "max_retries", MAX_RETRIES)
+    monkeypatch.setattr("app.tasks.deliver.validate_egress_url", lambda *_args, **_kwargs: None)
 
 
 @pytest.fixture
@@ -194,4 +197,68 @@ class TestDeliverWebhookTask:
         assert mock_post.call_count == 3
         statuses = [c.kwargs["status"] for c in mock_delivery_services["record"].call_args_list]
         assert statuses == ["failed", "failed", "success"]
+        mock_delivery_services["dlq"].assert_not_called()
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            DeliveryTargetMissingError("Subscription sub-1 not found"),
+            SubscriptionInactiveError("Subscription sub-1 is inactive"),
+        ],
+        ids=["missing-target", "inactive-subscription"],
+    )
+    def test_skips_missing_or_inactive_target_without_retry_or_dlq(
+        self, mock_delivery_services, exc
+    ):
+        mock_delivery_services["build"].side_effect = exc
+        with patch("httpx.Client.post") as mock_post:
+            deliver_webhook.apply(args=["evt-1", "sub-1"], retries=0, throw=True)
+
+        mock_post.assert_not_called()
+        mock_delivery_services["record"].assert_not_called()
+        mock_delivery_services["publish"].assert_not_called()
+        mock_delivery_services["dlq"].assert_not_called()
+
+    def test_blocked_egress_dead_letters_immediately_without_http_post(
+        self, mock_delivery_services, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "app.tasks.deliver.validate_egress_url",
+            MagicMock(side_effect=EgressValidationError("disallowed IP 127.0.0.1")),
+        )
+        with patch("httpx.Client.post") as mock_post:
+            deliver_webhook.apply(args=["evt-1", "sub-1"], retries=0, throw=True)
+
+        mock_post.assert_not_called()
+        mock_delivery_services["dlq"].assert_called_once()
+        assert "disallowed IP" in mock_delivery_services["dlq"].call_args.kwargs["reason"]
+
+    def test_dns_resolution_error_schedules_retry_without_dlq(
+        self, mock_delivery_services, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "app.tasks.deliver.validate_egress_url",
+            MagicMock(side_effect=EgressResolutionError("Temporary failure in name resolution")),
+        )
+        with patch("httpx.Client.post") as mock_post:
+            with pytest.raises(Retry):
+                deliver_webhook.apply(args=["evt-1", "sub-1"], retries=0, throw=True)
+
+        mock_post.assert_not_called()
+        mock_delivery_services["record"].assert_called_once_with(
+            "evt-1",
+            "sub-1",
+            attempt_number=1,
+            status="failed",
+            response_code=None,
+            response_body=None,
+            error_detail="Temporary failure in name resolution",
+        )
+        mock_delivery_services["publish"].assert_called_once_with(
+            "evt-1",
+            "sub-1",
+            "failed",
+            response_code=None,
+            attempt_number=1,
+        )
         mock_delivery_services["dlq"].assert_not_called()

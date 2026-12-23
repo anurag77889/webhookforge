@@ -38,6 +38,14 @@ def _get_sync_redis() -> redis.Redis:
     return _sync_redis
 
 
+class DeliveryTargetMissingError(ValueError):
+    """Raised when an event or subscription row no longer exists."""
+
+
+class SubscriptionInactiveError(ValueError):
+    """Raised when a subscription has been deactivated before delivery."""
+
+
 # ---------------------------------------------------------------------------
 # build_signed_request
 # ---------------------------------------------------------------------------
@@ -59,9 +67,11 @@ def build_signed_request(
         subscription = session.get(Subscription, parsed_sub_id)
 
     if event is None:
-        raise ValueError(f"Event {event_id} not found")
+        raise DeliveryTargetMissingError(f"Event {event_id} not found")
     if subscription is None:
-        raise ValueError(f"Subscription {subscription_id} not found")
+        raise DeliveryTargetMissingError(f"Subscription {subscription_id} not found")
+    if not subscription.active:
+        raise SubscriptionInactiveError(f"Subscription {subscription_id} is inactive")
 
     payload_dict = {
         "event_id": str(event.id),

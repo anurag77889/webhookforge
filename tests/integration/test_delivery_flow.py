@@ -21,6 +21,12 @@ from app.tasks.dispatch import dispatch_event
 MAX_RETRIES = 4
 
 
+@pytest.fixture(autouse=True)
+def allow_mock_endpoints(monkeypatch: pytest.MonkeyPatch):
+    """Integration tests intercept fake .example.com URLs with respx."""
+    monkeypatch.setattr("app.tasks.deliver.validate_egress_url", lambda *_args, **_kwargs: None)
+
+
 @pytest.fixture
 def test_setup():
     evt_id = uuid.uuid4()

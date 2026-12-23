@@ -1,5 +1,6 @@
 """Webhook subscription API routes."""
 
+import asyncio
 import uuid
 from typing import Annotated
 
@@ -7,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import require_api_key
+from app.config import settings
 from app.database import get_db
 from app.schemas.subscription import (
     EVENT_TYPE_PATTERN,
@@ -14,6 +16,7 @@ from app.schemas.subscription import (
     SubscriptionListResponse,
     SubscriptionResponse,
 )
+from app.services.egress import EgressResolutionError, EgressValidationError, validate_egress_url
 from app.services.subscriptions import (
     create_subscription,
     deactivate_subscription,
@@ -31,6 +34,14 @@ async def register_subscription(
     session: DatabaseSession,
     _: WriteAuthorized,
 ) -> SubscriptionResponse:
+    try:
+        await asyncio.to_thread(
+            validate_egress_url,
+            str(subscription_input.endpoint_url),
+            allow_private=settings.ALLOW_PRIVATE_EGRESS,
+        )
+    except (EgressValidationError, EgressResolutionError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return SubscriptionResponse.model_validate(
         await create_subscription(session, subscription_input)
     )
