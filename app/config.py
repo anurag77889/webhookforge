@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     MAX_DELIVERY_RETRIES: int = 4
     DELIVERY_TIMEOUT_SECONDS: float = 5.0
     MAX_PAYLOAD_SIZE_BYTES: int = 65536
+    # Explicit local/test-only bypass for ADR-005 egress IP validation.
+    ALLOW_PRIVATE_EGRESS: bool = False
 
     # Rate limiting
     RATE_LIMIT_EVENTS_PER_MINUTE: int = 100

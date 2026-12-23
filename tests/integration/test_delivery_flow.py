@@ -6,7 +6,6 @@ import uuid
 import httpx
 import pytest
 import respx
-from celery.exceptions import MaxRetriesExceededError
 
 from app.database import SyncSessionFactory
 from app.models.delivery_attempt import DeliveryAttempt
@@ -17,6 +16,15 @@ from app.models.subscription import Subscription
 from app.services.signing import verify_signature
 from app.tasks.deliver import deliver_webhook
 from app.tasks.dispatch import dispatch_event
+
+# Documented policy: four retries plus the initial attempt = five attempts.
+MAX_RETRIES = 4
+
+
+@pytest.fixture(autouse=True)
+def allow_mock_endpoints(monkeypatch: pytest.MonkeyPatch):
+    """Integration tests intercept fake .example.com URLs with respx."""
+    monkeypatch.setattr("app.tasks.deliver.validate_egress_url", lambda *_args, **_kwargs: None)
 
 
 @pytest.fixture
@@ -119,37 +127,41 @@ class TestDeliveryFlow:
         sub_id = test_setup["subscription_id"]
         endpoint = test_setup["endpoint"]
 
-        # Mock subscriber endpoint failing with 500
-        respx.post(endpoint).mock(
+        # Mock subscriber endpoint failing with 500 on every attempt
+        route = respx.post(endpoint).mock(
             return_value=httpx.Response(500, text="Internal Server Error")
         )
 
-        # Simulating delivery at max retries (retries=settings.MAX_DELIVERY_RETRIES)
+        # Real Celery retry semantics (no mocking of Task.retry): eager apply
+        # with throw=False runs the whole retry chain inline.
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(
-                deliver_webhook,
-                "retry",
-                lambda *args, **kwargs: (_ for _ in ()).throw(MaxRetriesExceededError("Max retries")),
-            )
-            deliver_webhook.apply(args=[evt_id, sub_id], retries=4, throw=True)
+            mp.setattr(deliver_webhook, "max_retries", MAX_RETRIES)
+            result = deliver_webhook.apply(args=[evt_id, sub_id], retries=0, throw=False)
 
-        # Verify DB has DLQ record
+        assert result.successful(), result.result
+        assert route.call_count == MAX_RETRIES + 1
+
         with SyncSessionFactory() as session:
+            attempts = (
+                session.query(DeliveryAttempt)
+                .filter_by(event_id=uuid.UUID(evt_id), subscription_id=uuid.UUID(sub_id))
+                .order_by(DeliveryAttempt.attempt_number)
+                .all()
+            )
+            assert [a.attempt_number for a in attempts] == list(range(1, MAX_RETRIES + 2))
+            assert [a.status for a in attempts] == ["failed"] * MAX_RETRIES + ["dead_lettered"]
+
+            final_attempt = attempts[-1]
+            # The final attempt keeps the subscriber's response data.
+            assert final_attempt.response_code == 500
+            assert final_attempt.response_body == "Internal Server Error"
+
             dlq = session.query(DLQRecord).filter_by(
                 event_id=uuid.UUID(evt_id),
                 subscription_id=uuid.UUID(sub_id),
-            ).first()
-            assert dlq is not None
+            ).one()
             assert "HTTP 500" in dlq.reason
-
-            # Verify the delivery attempt was marked dead_lettered
-            attempt = session.query(DeliveryAttempt).filter_by(
-                event_id=uuid.UUID(evt_id),
-                subscription_id=uuid.UUID(sub_id),
-                status="dead_lettered",
-            ).first()
-            assert attempt is not None
-            assert dlq.final_attempt_id == attempt.id
+            assert dlq.final_attempt_id == final_attempt.id
 
     def test_dispatch_and_delivery_pipeline(self, test_setup):
         evt_id = test_setup["event_id"]

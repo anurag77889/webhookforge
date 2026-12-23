@@ -12,6 +12,7 @@ from app.models.dlq_record import DLQRecord
 from app.models.event import Event
 from app.models.subscription import Subscription
 from app.services.delivery import (
+    SubscriptionInactiveError,
     build_signed_request,
     move_to_dlq,
     publish_status_update,
@@ -84,6 +85,16 @@ class TestBuildSignedRequest:
         fake_sub_id = str(uuid.uuid4())
         with pytest.raises(ValueError, match=f"Subscription {fake_sub_id} not found"):
             build_signed_request(evt_id, fake_sub_id)
+
+    def test_build_signed_request_inactive_subscription_raises(self, sample_event_and_subscription):
+        evt_id, sub_id, _, _ = sample_event_and_subscription
+        with SyncSessionFactory.begin() as session:
+            sub = session.get(Subscription, uuid.UUID(sub_id))
+            assert sub is not None
+            sub.active = False
+
+        with pytest.raises(SubscriptionInactiveError, match=f"Subscription {sub_id} is inactive"):
+            build_signed_request(evt_id, sub_id)
 
 
 class TestRecordAttempt:
