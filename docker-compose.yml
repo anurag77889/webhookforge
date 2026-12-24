@@ -56,6 +56,22 @@ services:
       retries: 5
       start_period: 25s
 
+  celery_beat:
+    build: .
+    command: celery -A app.celery_app beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+    environment:
+      - POSTGRES_URL=postgresql+asyncpg://webhookforge:webhookforge@postgres:5432/webhookforge
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+
   postgres:
     image: postgres:15-alpine
     environment:

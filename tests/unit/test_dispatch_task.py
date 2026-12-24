@@ -1,14 +1,14 @@
 """Unit tests for app.tasks.dispatch (dispatch_event task)."""
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from app.database import SyncSessionFactory
 from app.models.event import Event
 from app.models.outbox import OutboxRecord
 from app.models.subscription import Subscription
-from app.tasks.dispatch import dispatch_event
+from app.tasks.dispatch import dispatch_event, sweep_undispatched_outbox
 
 
 def _setup_event_and_outbox(event_type: str = "order.created"):
@@ -119,3 +119,96 @@ class TestDispatchEventTask:
 
         assert result == 0
         mock_deliver_delay.assert_not_called()
+
+    def test_sweep_undispatched_outbox_enqueues_only_stale_pending(self):
+        stale_evt_id = _setup_event_and_outbox("sweep.stale")
+        fresh_evt_id = _setup_event_and_outbox("sweep.fresh")
+        done_evt_id = _setup_event_and_outbox("sweep.done")
+
+        now = datetime.now(UTC)
+        with SyncSessionFactory.begin() as session:
+            stale = session.query(OutboxRecord).filter_by(event_id=uuid.UUID(stale_evt_id)).one()
+            stale.created_at = now - timedelta(seconds=60)
+            done = session.query(OutboxRecord).filter_by(event_id=uuid.UUID(done_evt_id)).one()
+            done.created_at = now - timedelta(seconds=60)
+            done.dispatched_at = now
+
+        try:
+            with patch("app.tasks.dispatch.dispatch_event.delay") as mock_delay:
+                count = sweep_undispatched_outbox(min_age_seconds=10)
+
+            assert count >= 1
+            enqueued_ids = {call.args[0] for call in mock_delay.call_args_list}
+            assert stale_evt_id in enqueued_ids
+            assert fresh_evt_id not in enqueued_ids
+            assert done_evt_id not in enqueued_ids
+        finally:
+            ids = [uuid.UUID(stale_evt_id), uuid.UUID(fresh_evt_id), uuid.UUID(done_evt_id)]
+            with SyncSessionFactory.begin() as session:
+                session.query(OutboxRecord).filter(OutboxRecord.event_id.in_(ids)).delete(synchronize_session=False)
+                session.query(Event).filter(Event.id.in_(ids)).delete(synchronize_session=False)
+
+    def test_sweep_undispatched_outbox_twice(self):
+        evt_id = _setup_event_and_outbox("sweep.lease")
+        now = datetime.now(UTC)
+        with SyncSessionFactory.begin() as session:
+            row = session.query(OutboxRecord).filter_by(event_id=uuid.UUID(evt_id)).one()
+            row.created_at = now - timedelta(seconds=60)
+
+        try:
+            with patch("app.tasks.dispatch.dispatch_event.delay") as mock_delay:
+                first = sweep_undispatched_outbox(min_age_seconds=10, lease_seconds=60)
+                second = sweep_undispatched_outbox(min_age_seconds=10, lease_seconds=60)
+
+            assert first >= 1
+            assert second == 0
+            enqueued_ids = [call.args[0] for call in mock_delay.call_args_list]
+            assert enqueued_ids.count(evt_id) == 1
+
+            # Expire the lease -> next sweep must pick it up again.
+            with SyncSessionFactory.begin() as session:
+                row = session.query(OutboxRecord).filter_by(event_id=uuid.UUID(evt_id)).one()
+                row.next_attempt_at = now - timedelta(seconds=1)
+
+            with patch("app.tasks.dispatch.dispatch_event.delay") as mock_delay:
+                third = sweep_undispatched_outbox(min_age_seconds=10, lease_seconds=60)
+
+            assert third == 1
+            assert [call.args[0] for call in mock_delay.call_args_list] == [evt_id]
+        finally:
+            with SyncSessionFactory.begin() as session:
+                session.query(OutboxRecord).filter_by(event_id=uuid.UUID(evt_id)).delete()
+                session.query(Event).filter_by(id=uuid.UUID(evt_id)).delete()
+
+    def test_sweep_undispatched_outbox_skips_poison_pills(self):
+        poison1 = _setup_event_and_outbox("sweep.poison1")
+        poison2 = _setup_event_and_outbox("sweep.poison2")
+        healthy = _setup_event_and_outbox("sweep.healthy")
+        now = datetime.now(UTC)
+
+        with SyncSessionFactory.begin() as session:
+            for eid, age in ((poison1, 120), (poison2, 110)):
+                row = session.query(OutboxRecord).filter_by(event_id=uuid.UUID(eid)).one()
+                row.created_at = now - timedelta(seconds=age)
+                row.dispatch_attempts = 5
+            healthy_row = session.query(OutboxRecord).filter_by(event_id=uuid.UUID(healthy)).one()
+            healthy_row.created_at = now - timedelta(seconds=30)
+
+        try:
+            with patch("app.tasks.dispatch.dispatch_event.delay") as mock_delay:
+                count = sweep_undispatched_outbox(batch_size=2, min_age_seconds=10, max_attempts=5)
+
+            assert count >= 1
+            enqueued_ids = [call.args[0] for call in mock_delay.call_args_list]
+            assert healthy in enqueued_ids
+            assert poison1 not in enqueued_ids
+            assert poison2 not in enqueued_ids
+
+            with SyncSessionFactory() as session:
+                healthy_row = session.query(OutboxRecord).filter_by(event_id=uuid.UUID(healthy)).one()
+                assert healthy_row.dispatch_attempts == 1
+        finally:
+            ids = [uuid.UUID(poison1), uuid.UUID(poison2), uuid.UUID(healthy)]
+            with SyncSessionFactory.begin() as session:
+                session.query(OutboxRecord).filter(OutboxRecord.event_id.in_(ids)).delete(synchronize_session=False)
+                session.query(Event).filter(Event.id.in_(ids)).delete(synchronize_session=False)
