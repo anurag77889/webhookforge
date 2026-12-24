@@ -33,6 +33,14 @@ celery_app.conf.update(
     timezone="UTC",
     enable_utc=True,
     include=["app.tasks.deliver", "app.tasks.dispatch"],
+
+    # Periodic recovery for outbox records whose broker publish failed after commit.
+    beat_schedule={
+        "sweep-undispatched-outbox": {
+            "task": "webhookforge.sweep_undispatched_outbox",
+            "schedule": 30.0,
+        },
+    },
 )
 
 # Discover task modules.

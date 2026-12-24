@@ -35,5 +35,6 @@ class OutboxRecord(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     event: Mapped[Event] = relationship(back_populates="outbox_records")
