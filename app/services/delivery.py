@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 
 import redis
 import structlog
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import settings
@@ -93,6 +93,17 @@ def build_signed_request(
 
     return subscription.endpoint_url, headers, payload_bytes
 
+# ---------------------------------------------------------------------------
+# is_subscription_active
+# ---------------------------------------------------------------------------
+
+def is_subscription_active(subscription_id: str) -> bool:
+    parsed_sub_id = uuid.UUID(subscription_id)
+
+    with SyncSessionFactory() as session:
+        active = session.scalar(select(Subscription.active).where(Subscription.id == parsed_sub_id))
+    
+    return bool(active)
 
 # ---------------------------------------------------------------------------
 # record_attempt

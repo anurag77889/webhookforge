@@ -13,6 +13,7 @@ from app.services.delivery import (
     DeliveryTargetMissingError,
     SubscriptionInactiveError,
     build_signed_request,
+    is_subscription_active,
     move_to_dlq,
     publish_status_update,
     record_attempt,
@@ -51,6 +52,7 @@ def deliver_webhook(self: Task, event_id: str, subscription_id: str) -> None:
         endpoint_url, headers, payload_bytes = build_signed_request(event_id, subscription_id)
     except (DeliveryTargetMissingError, SubscriptionInactiveError) as exc:
         log.warning("delivery_skipped", reason=str(exc))
+        publish_status_update(event_id, subscription_id, "skipped", attempt_number=attempt_number)
         return
     
     response_code: int | None = None
@@ -58,6 +60,10 @@ def deliver_webhook(self: Task, event_id: str, subscription_id: str) -> None:
 
     try:
         validate_egress_url(endpoint_url, allow_private=settings.ALLOW_PRIVATE_EGRESS)
+        if not is_subscription_active(subscription_id):
+            log.warning("delivery_skipped", reason=f"Subscription {subscription_id} is inactive")
+            publish_status_update(event_id, subscription_id, "skipped", attempt_number=attempt_number)
+            return
         with httpx.Client(
             timeout=settings.DELIVERY_TIMEOUT_SECONDS,
             follow_redirects=False,

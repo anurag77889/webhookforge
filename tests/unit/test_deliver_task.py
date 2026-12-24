@@ -28,6 +28,7 @@ def fixed_retry_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin the policy so tests don't depend on a local .env override."""
     monkeypatch.setattr(deliver_webhook, "max_retries", MAX_RETRIES)
     monkeypatch.setattr("app.tasks.deliver.validate_egress_url", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("app.tasks.deliver.is_subscription_active", lambda *_args: True)
 
 
 @pytest.fixture
@@ -216,7 +217,29 @@ class TestDeliverWebhookTask:
 
         mock_post.assert_not_called()
         mock_delivery_services["record"].assert_not_called()
-        mock_delivery_services["publish"].assert_not_called()
+        mock_delivery_services["publish"].assert_called_once_with(
+            "evt-1",
+            "sub-1",
+            "skipped",
+            attempt_number=1,
+        )
+        mock_delivery_services["dlq"].assert_not_called()
+
+    def test_skips_when_subscription_deactivated_after_egress_check(
+        self, mock_delivery_services, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("app.tasks.deliver.is_subscription_active", lambda *_args: False)
+        with patch("httpx.Client.post") as mock_post:
+            deliver_webhook.apply(args=["evt-1", "sub-1"], retries=0, throw=True)
+
+        mock_post.assert_not_called()
+        mock_delivery_services["record"].assert_not_called()
+        mock_delivery_services["publish"].assert_called_once_with(
+            "evt-1",
+            "sub-1",
+            "skipped",
+            attempt_number=1,
+        )
         mock_delivery_services["dlq"].assert_not_called()
 
     def test_blocked_egress_dead_letters_immediately_without_http_post(
