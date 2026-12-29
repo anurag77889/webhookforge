@@ -285,3 +285,17 @@ class TestDeliverWebhookTask:
             attempt_number=1,
         )
         mock_delivery_services["dlq"].assert_not_called()
+
+    def test_replay_attempt_offset_continues_attempt_numbering(self, mock_delivery_services):
+        responses = [_response(502, "bad gateway"), _response(200, "ok")]
+        with patch("httpx.Client.post", side_effect=responses):
+            result = deliver_webhook.apply(args=["evt-1", "sub-1", 5], retries=0, throw=False)
+
+        assert result.successful()
+        attempt_numbers = [
+            c.kwargs["attempt_number"] for c in mock_delivery_services["record"].call_args_list
+        ]
+        assert attempt_numbers == [6, 7]
+        statuses = [c.kwargs["status"] for c in mock_delivery_services["record"].call_args_list]
+        assert statuses == ["failed", "success"]
+        mock_delivery_services["dlq"].assert_not_called()

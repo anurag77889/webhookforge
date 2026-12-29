@@ -28,7 +28,12 @@ logger = structlog.get_logger()
     max_retries=settings.MAX_DELIVERY_RETRIES,
     name="webhookforge.deliver_webhook",
 )
-def deliver_webhook(self: Task, event_id: str, subscription_id: str) -> None:
+def deliver_webhook(
+    self: Task,
+    event_id: str,
+    subscription_id: str,
+    attempt_offset: int = 0,
+) -> None:
     """POST an event payload to a subscriber endpoint.
 
     On failure the task retries with exponential backoff + jitter. When the
@@ -40,7 +45,7 @@ def deliver_webhook(self: Task, event_id: str, subscription_id: str) -> None:
     ``MaxRetriesExceededError``, so catching that error would never reach the
     dead-letter path.
     """
-    attempt_number = self.request.retries + 1
+    attempt_number = attempt_offset + self.request.retries + 1
     log = logger.bind(
         event_id=event_id,
         subscription_id=subscription_id,
