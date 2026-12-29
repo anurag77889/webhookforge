@@ -31,3 +31,15 @@ class EventDeliveriesResponse(BaseModel):
     limit: int
     offset: int
     total_subscriptions: int
+
+
+class ReplayRequest(BaseModel):
+    subscription_id: uuid.UUID
+
+
+class ReplayResponse(BaseModel):
+    event_id: uuid.UUID
+    subscription_id: uuid.UUID
+    status: str = "queued"
+    attempt_offset: int
+    replayed_at: datetime

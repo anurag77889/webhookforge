@@ -2,24 +2,39 @@
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import distinct, func, select
+from sqlalchemy import distinct, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.delivery_attempt import DeliveryAttempt
+from app.models.dlq_record import DLQRecord
 from app.models.event import Event
 from app.models.outbox import OutboxRecord
 from app.models.subscription import Subscription
 from app.schemas.delivery import (
     DeliveryAttemptResponse,
     EventDeliveriesResponse,
+    ReplayResponse,
     SubscriptionDeliveriesResponse,
 )
 
 logger = structlog.get_logger()
+
+
+class DLQRecordNotFoundError(LookupError):
+    """Raised when no DLQ record exists for an event/subscription pair."""
+
+
+class DLQAlreadyReplayedError(ValueError):
+    """Raised when attempting to replay an already-replayed DLQ record."""
+
+
+class SubscriptionInactiveForReplayError(ValueError):
+    """Raised when attempting to replay a DLQ record for an inactive subscription."""
 
 
 @dataclass(frozen=True)
@@ -125,3 +140,68 @@ async def get_event_deliveries(
         limit=limit,
         offset=offset,
     )
+
+
+async def replay_dlq_event(
+    session: AsyncSession,
+    event_id: uuid.UUID,
+    subscription_id: uuid.UUID,
+) -> ReplayResponse:
+    """Atomically claim a DLQ record for manual replay."""
+    dlq_record = await session.scalar(
+        select(DLQRecord)
+        .where(
+            DLQRecord.event_id == event_id,
+            DLQRecord.subscription_id == subscription_id,
+        )
+        .with_for_update()
+    )
+    if dlq_record is None:
+        raise DLQRecordNotFoundError("DLQ record not found for this event and subscription.")
+    if dlq_record.replayed_at is not None:
+        raise DLQAlreadyReplayedError("DLQ record has already been replayed.")
+
+    active = await session.scalar(
+        select(Subscription.active).where(Subscription.id == subscription_id)
+    )
+    if not active:
+        raise SubscriptionInactiveForReplayError("Cannot replay delivery for an inactive subscription.")
+
+    attempt_offset = (
+        await session.scalar(
+            select(func.coalesce(func.max(DeliveryAttempt.attempt_number), 0)).where(
+                DeliveryAttempt.event_id == event_id,
+                DeliveryAttempt.subscription_id == subscription_id,
+            )
+        )
+        or 0
+    )
+
+    replayed_at = datetime.now(UTC)
+    dlq_record.replayed_at = replayed_at
+    await session.commit()
+
+    return ReplayResponse(
+        event_id=event_id,
+        subscription_id=subscription_id,
+        status="queued",
+        attempt_offset=attempt_offset,
+        replayed_at=replayed_at,
+    )
+
+
+async def reset_dlq_replayed_at(
+    session: AsyncSession,
+    event_id: uuid.UUID,
+    subscription_id: uuid.UUID,
+) -> None:
+    """Revert ``replayed_at`` when broker enqueue fails after claiming a replay."""
+    await session.execute(
+        update(DLQRecord)
+        .where(
+            DLQRecord.event_id == event_id,
+            DLQRecord.subscription_id == subscription_id,
+        )
+        .values(replayed_at=None)
+    )
+    await session.commit()

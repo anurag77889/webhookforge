@@ -177,7 +177,7 @@ def move_to_dlq(
 ) -> None:
     """Insert a DLQ record and mark the last delivery attempt as dead-lettered.
 
-    Uses ``ON CONFLICT DO NOTHING`` so duplicate calls (from
+    Uses ``ON CONFLICT DO UPDATE`` so duplicate calls (from
     ``task_acks_late`` re-delivery) are harmless.
     """
     stmt = (
@@ -188,7 +188,12 @@ def move_to_dlq(
             final_attempt_id=final_attempt_id,
             reason=reason[:2000],
         )
-        .on_conflict_do_nothing(constraint="uq_dlq_event_subscription")
+        .on_conflict_do_update(
+            constraint="uq_dlq_event_subscription",
+            set_={
+                "final_attempt_id": final_attempt_id,
+                "reason": reason[:2000],
+            })
     )
 
     with SyncSessionFactory.begin() as session:
