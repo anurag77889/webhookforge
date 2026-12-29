@@ -5,13 +5,19 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import distinct, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.delivery_attempt import DeliveryAttempt
 from app.models.event import Event
 from app.models.outbox import OutboxRecord
 from app.models.subscription import Subscription
+from app.schemas.delivery import (
+    DeliveryAttemptResponse,
+    EventDeliveriesResponse,
+    SubscriptionDeliveriesResponse,
+)
 
 logger = structlog.get_logger()
 
@@ -47,3 +53,75 @@ async def ingest_event(session: AsyncSession, *, idempotency_key: str, event_typ
     await session.commit()
     logger.info("event_ingested", event_id=str(event_id), event_type=event_type, status="queued")
     return IngestedEvent(event_id=event_id, created=True, subscriptions_notified=subscription_count or 0)
+
+
+async def get_event_deliveries(
+    session: AsyncSession, 
+    event_id: uuid.UUID,
+    subscription_id: uuid.UUID | None = None,
+    limit: int = 50,
+    offset: int = 0
+) -> EventDeliveriesResponse | None:
+    """Return delivery attempts for *event_id*, grouped by subscription."""
+    event = await session.get(Event, event_id)
+    if event is None:
+        return None
+    
+    filters = [DeliveryAttempt.event_id == event_id]
+    if subscription_id is not None:
+        filters.append(DeliveryAttempt.subscription_id == subscription_id)
+    
+    total_subscriptions = (
+        await session.scalar(
+            select(func.count(distinct(DeliveryAttempt.subscription_id))).where(*filters)
+        )
+    ) or 0
+
+    page_sub_ids = list(
+        await session.scalars(
+            select(DeliveryAttempt.subscription_id)
+            .where(*filters)
+            .group_by(DeliveryAttempt.subscription_id)
+            .order_by(func.min(DeliveryAttempt.attempted_at), DeliveryAttempt.subscription_id)
+            .limit(limit)
+            .offset(offset)
+        )
+    )
+    if not page_sub_ids:
+        return EventDeliveriesResponse(
+            event_id=event.id,
+            event_type=event.event_type,
+            deliveries=[],
+            total_subscriptions=total_subscriptions,
+            limit=limit,
+            offset=offset,
+        )
+
+    statement = (
+        select(DeliveryAttempt, Subscription.endpoint_url)
+        .join(Subscription, Subscription.id == DeliveryAttempt.subscription_id)
+        .where(DeliveryAttempt.event_id == event_id, DeliveryAttempt.subscription_id.in_(page_sub_ids))
+        .order_by(DeliveryAttempt.subscription_id, DeliveryAttempt.attempt_number)
+    )
+    rows = (await session.execute(statement)).all()
+
+    grouped: dict[uuid.UUID, SubscriptionDeliveriesResponse] = {}
+    for attempt, endpoint_url in rows:
+        entry = grouped.get(attempt.subscription_id)
+        if entry is None:
+            entry = SubscriptionDeliveriesResponse(
+                subscription_id=attempt.subscription_id,
+                endpoint_url=endpoint_url,
+                attempts=[],
+            )
+            grouped[attempt.subscription_id] = entry
+        entry.attempts.append(DeliveryAttemptResponse.model_validate(attempt))
+
+    return EventDeliveriesResponse(
+        event_id=event.id,
+        event_type=event.event_type,
+        deliveries=[grouped[sub_id] for sub_id in page_sub_ids if sub_id in grouped],
+        total_subscriptions=total_subscriptions,
+        limit=limit,
+        offset=offset,
+    )

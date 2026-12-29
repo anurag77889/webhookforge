@@ -49,7 +49,7 @@ class DeliveryAttempt(Base):
         Uuid, ForeignKey("events.id", ondelete="CASCADE"), nullable=False
     )
     subscription_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, ForeignKey("subscriptions.id", ondelete="CASCADE"), nullable=False
+        Uuid, ForeignKey("subscriptions.id", ondelete="RESTRICT"), nullable=False
     )
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     status: Mapped[str] = mapped_column(Text, nullable=False)

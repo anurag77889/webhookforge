@@ -1,18 +1,20 @@
 """Inbound event API routes."""
 
 import asyncio
+import uuid
 from typing import Annotated
 
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import require_api_key
 from app.database import get_db
 from app.models.outbox import OutboxRecord
+from app.schemas.delivery import EventDeliveriesResponse
 from app.schemas.event import EventAcceptedResponse, EventCreate, EventDuplicateResponse
-from app.services.events import ingest_event
+from app.services.events import get_event_deliveries, ingest_event
 from app.tasks.dispatch import dispatch_event
 
 logger = structlog.get_logger()
@@ -48,3 +50,18 @@ async def create_event(event_input: EventCreate, session: DatabaseSession, _: Wr
         except Exception:
             await session.rollback()
     return EventAcceptedResponse(event_id=result.event_id, status="queued", subscriptions_notified=result.subscriptions_notified)
+
+
+@router.get("/{event_id}/deliveries", response_model=EventDeliveriesResponse)
+async def list_event_deliveries(
+    event_id: uuid.UUID,
+    session: DatabaseSession,
+    _: WriteAuthorized,
+    subscription_id: Annotated[uuid.UUID | None, Query()] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> EventDeliveriesResponse:
+    deliveries = await get_event_deliveries(session, event_id, subscription_id, limit, offset)
+    if deliveries is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+    return deliveries
